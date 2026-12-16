@@ -1,3 +1,9 @@
+## [1.8.0](https://github.com/yupanzi/dingorg/compare/v1.7.0...v1.8.0) (2026-12-16)
+
+### Features
+
+* **oidc:** 新增可选 scope departments，下发直属部门 dept_ids ([51be553](https://github.com/yupanzi/dingorg/commit/51be553538464a81c8c84ef026272c1b86d1323e))
+
 ## [1.7.0](https://github.com/yupanzi/dingorg/compare/v1.6.0...v1.7.0) (2026-11-23)
 
 ### Features
