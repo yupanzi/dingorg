@@ -115,6 +115,17 @@ maybe("findAccount 准入 (需要 DATABASE_URL)", () => {
 		expect(claims).not.toHaveProperty("email_verified");
 	});
 
+	it("一次 findAccount 连同取 claim 只查一次库", async () => {
+		const query = vi.spyOn(db.$client, "query");
+		try {
+			const account = await findAccount(ctx, MEMBER_UNIONID, token);
+			await account?.claims("userinfo", "openid departments", {}, []);
+			expect(query).toHaveBeenCalledTimes(1);
+		} finally {
+			query.mockRestore();
+		}
+	});
+
 	it("绝不发 roles claim", async () => {
 		const account = await findAccount(ctx, MEMBER_UNIONID);
 		const claims = await account?.claims(

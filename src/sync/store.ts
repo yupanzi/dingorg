@@ -363,6 +363,8 @@ export interface Member {
 	displayName: string;
 	email: string | null;
 	avatar: string | null;
+	/** 直属部门（不含上级），升序；没有部门是 [] */
+	deptIds: number[];
 }
 
 /**
@@ -381,6 +383,11 @@ export async function findMember(
 			displayName: orgUsers.displayName,
 			email: orgUsers.email,
 			avatar: orgUsers.avatar,
+			// 子查询而不是另发一条：不多一次往返，也和其余列出自同一轮同步。int8[] 回来是字符串数组
+			deptIds:
+				sql`array(select ${orgUserDepts.deptId} from ${orgUserDepts} where ${eq(orgUserDepts.userid, orgUsers.userid)} order by ${orgUserDepts.deptId})`.mapWith(
+					(ids: string[]) => ids.map(Number),
+				),
 		})
 		.from(orgUsers)
 		.innerJoin(orgSync, ownSynced(appKey))

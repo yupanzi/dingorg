@@ -96,8 +96,8 @@ scripts/             release-version（发版时把版本写回 package.json 与
 - ⚠️ **`createOidcProvider` 末尾对每个 client 的 `Client.find` 别删**：静态 client 要到那时才过
   上游校验，删了配错就变成「启动正常、那个下游所有人登录失败」。所以 `env.ts` 的 zod 只管
   比上游更严的规则。
-- **scope / grant / token 认证方式是常量**，不做成可配、不按 client 配。`CLIENT_SCOPE` 与
-  `oidc/provider.ts` 的 `claims` 映射改一边要改另一边。
+- **scope / grant / token 认证方式是常量**，不做成可配、不按 client 配。scope 与 claim 的对应只写在
+  `CLAIMS_BY_SCOPE`，`CLIENT_SCOPE` 由它推出。
 - **不签发 refresh token**：没有 `offline_access`，client 也不登记 `refresh_token` grant。
 
 ### OIDC Provider（`oidc/`）
@@ -118,7 +118,12 @@ scripts/             release-version（发版时把版本写回 package.json 与
 - **是否信任 `x-forwarded-*` 从 `PUBLIC_ORIGIN` 的协议推（`env.ts` 的 `trustsProxyHeaders`）**，
   别加回单独的开关：fastify 与 oidc-provider 两处必须读同一个值。
 - **claim 集合固定**：`sub` / `name` / `preferred_username` / `email` / `email_verified` /
-  `picture`。加一项等于改跨系统契约。
+  `picture`，外加授予了可选 scope `departments` 才有的 `dept_ids`。加一项等于改跨系统契约；没有
+  `roles` 与职级。
+- **`dept_ids` = 直属部门的钉钉 dept_id（数字、升序、不含上级），没有部门是 `[]`**：与其他 claim 同出
+  `findMember` 那一条 SQL，别为它另发查询或问钉钉。部门变动在下一轮同步、用户再次登录后生效。
+- ⚠️ **`oidc/provider.ts` 的 `loadExistingGrant` 别删**，理由在那里；哨兵是
+  `app.integration.test.ts` 的「复用以前没请求过它的会话」。
 - **撤销访问**：新的扫码与复用会话的授权都实时问钉钉，离职当下生效；钉钉实时校验不可用时退回同步
   结果（最长约 24 小时）。管不到的：已签发的 id_token（1 小时）、同步之前的 access_token 调 userinfo
   （只看同步结果）。⚠️ 删 `oidc_payloads` 里的会话不等于踢下线，下游会话在我们之外。

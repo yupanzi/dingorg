@@ -30,6 +30,8 @@ export function makeFindAccount(deps: Omit<AdmissionDeps, "log">): FindAccount {
 				// 没有 email 的人两个都不发：发 null 可能被下游当成「有这个键」
 				...(u.email ? { email: u.email, email_verified: true } : {}),
 				...(u.avatar ? { picture: u.avatar } : {}),
+				// 没有部门发 []：请求了 `departments` 的下游要分得清「没有部门」与「没给」
+				dept_ids: u.deptIds,
 			}),
 		};
 	};

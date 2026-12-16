@@ -19,11 +19,19 @@ import { authEntryNameSchema } from "./audit";
  */
 export const CLIENT_TOKEN_AUTH_METHOD = "client_secret_basic";
 
+/** 每个 scope 给出哪些 claim。刻意没有 `roles`：那是下游的事 */
+export const CLAIMS_BY_SCOPE = {
+	openid: ["sub"],
+	profile: ["name", "preferred_username", "picture"],
+	email: ["email", "email_verified"],
+	departments: ["dept_ids"],
+};
+
 /**
  * scope 不按 client 配：client 配了 scope 白名单，下游请求其外的 scope 会被硬拒，启动时
- * 发现不了。与 `provider.ts` 的 `claims` 映射改一边要改另一边。
+ * 发现不了。所以从映射推出来，别另写一份。
  */
-export const CLIENT_SCOPE = "openid profile email";
+export const CLIENT_SCOPE = Object.keys(CLAIMS_BY_SCOPE).join(" ");
 export const CLIENT_GRANT_TYPES = ["authorization_code"];
 // `as const` 不能省：oidc-provider 要 `readonly ResponseType[]`
 export const CLIENT_RESPONSE_TYPES = ["code"] as const;

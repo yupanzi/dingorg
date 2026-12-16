@@ -112,7 +112,7 @@ pnpm -s auth:oidc --name preview --redirect-uri https://pr-1.preview.example.com
 | --- | --- |
 | discovery | `https://<域名>/oidc/.well-known/openid-configuration` |
 | client_id / client_secret | 生成的 `id` / `secret` |
-| scope | `openid profile email` |
+| scope | `openid profile email`；要部门再加可选的 `departments` |
 | 流程 | authorization code，**强制 PKCE** |
 | token 端点认证 | `client_secret_basic` 或 `client_secret_post` |
 
@@ -138,8 +138,13 @@ id_token 与 userinfo 都给出这些，**集合是固定的**：
 | `preferred_username` | 即 `userName`：`email` 的 local part，没有时取显示名括号前的部分 |
 | `email` / `email_verified` | 企业邮箱（小写）；企业邮箱缺失或不合法、且配了 `EMAIL_FALLBACK_DOMAINS` 时，取钉钉名片上属于这些域名的「邮箱」。`email_verified` 恒为 true。**两者都没有的人两个都不出现** |
 | `picture` | 钉钉头像，没有时不出现 |
+| `dept_ids` | **可选，要请求 scope `departments`**。直属部门的钉钉 dept_id，数字数组、升序，如 `[9, 30]`；没有部门时是 `[]` |
 
-没有 `roles`、部门与职级 —— 要按职级授权就从 `/api/v1/org/users` 拿，或交给下游判定。
+- `dept_ids` **不含上级部门**：要判断「某部门及其下属」，拿 `GET /api/v1/org/departments` 的
+  `ancestorIds` 展开，部门名也在那里。
+- **部门变动在下一轮同步、用户再次登录后生效**：`dept_ids` 与其他 claim 出自同一份组织同步结果（默认
+  每天一轮，可手动触发），登录时不为它问钉钉；已签发的 id_token 不会变。
+- 没有 `roles` 与职级 —— 要按职级授权就从 `/api/v1/org/users` 拿，或交给下游判定。
 
 ### 撤销访问的时效
 

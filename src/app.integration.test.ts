@@ -3,6 +3,7 @@ import { inspect } from "node:util";
 
 import { and, eq } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
+import { decodeJwt } from "jose";
 import {
 	afterAll,
 	beforeAll,
@@ -25,6 +26,7 @@ import { fetchOrg } from "~/dingtalk/fetch-org";
 import { apiKeyEntryId } from "~/domain/api-key";
 import { CLIENT_SCOPE } from "~/domain/oidc-client";
 import type { OrgApiDirectoryResponse } from "~/domain/org-api";
+import type { FetchedOrg } from "~/domain/org-sync";
 import { SYNC_TRIGGER_SUMMARY } from "~/domain/sync";
 import { type IdpEnv, parseEnv } from "~/env";
 import { createOidcProvider } from "~/oidc/provider";
@@ -35,6 +37,7 @@ import {
 	holdLease,
 	member,
 	passCooldown,
+	ROOT_DEPT,
 	resetOrgSync,
 	seedOrgSync,
 } from "~/sync/testing";
@@ -209,7 +212,13 @@ maybe("IdP 路由契约 (需要 DATABASE_URL)", () => {
 			expect.arrayContaining(CLIENT_SCOPE.split(" ")),
 		);
 		expect(doc.claims_supported).toEqual(
-			expect.arrayContaining(["sub", "name", "preferred_username", "email"]),
+			expect.arrayContaining([
+				"sub",
+				"name",
+				"preferred_username",
+				"email",
+				"dept_ids",
+			]),
 		);
 		expect(doc.scopes_supported).not.toContain("roles");
 		expect(doc.claims_supported).not.toContain("roles");
@@ -405,9 +414,13 @@ maybe("IdP 路由契约 (需要 DATABASE_URL)", () => {
 			 * 发起授权，断言被送去扫码（而不是直接拿到授权码）；跳过钉钉授权页，直接带授权码
 			 * 回调，换出来的身份是 `unionId`
 			 */
-			async function scan(jar: Jar, unionId: string): Promise<Reply> {
+			async function scan(
+				jar: Jar,
+				unionId: string,
+				scope = "openid",
+			): Promise<Reply> {
 				const start = await authorize(
-					{ client_id: CLIENT_A.id, redirect_uri: REDIRECT_A },
+					{ client_id: CLIENT_A.id, redirect_uri: REDIRECT_A, scope },
 					headersOf(jar),
 				);
 				keep(jar, start);
@@ -424,15 +437,66 @@ maybe("IdP 路由契约 (需要 DATABASE_URL)", () => {
 				return cb;
 			}
 
-			/** 回调放行之后走完 resume，返回发给下游的授权码 */
-			async function resume(jar: Jar, cb: Reply): Promise<string> {
-				expect(cb.statusCode).toBe(303);
-				const res = await send(jar, pathOf(cb.headers.location));
+			/** 断言这一跳回到了下游（而不是去交互），返回它带的 `code` 或 `error` */
+			const landed = (jar: Jar, res: Reply): URLSearchParams => {
 				keep(jar, res);
 				expect(res.statusCode).toBe(303);
 				const to = new URL(String(res.headers.location));
 				expect(`${to.origin}${to.pathname}`).toBe(REDIRECT_A);
-				return to.searchParams.get("code") ?? "";
+				return to.searchParams;
+			};
+
+			/** 回调放行之后走完 resume，返回发给下游的授权码 */
+			async function resume(jar: Jar, cb: Reply): Promise<string> {
+				expect(cb.statusCode).toBe(303);
+				const res = await send(jar, pathOf(cb.headers.location));
+				return landed(jar, res).get("code") ?? "";
+			}
+
+			/** 复用会话的静默授权（`prompt=none`）：要任何交互都会带着 `error` 回来 */
+			async function silent(
+				jar: Jar,
+				scope = "openid",
+			): Promise<URLSearchParams> {
+				const res = await authorize(
+					{
+						client_id: CLIENT_A.id,
+						redirect_uri: REDIRECT_A,
+						prompt: "none",
+						scope,
+					},
+					headersOf(jar),
+				);
+				return landed(jar, res);
+			}
+
+			const userinfo = (accessToken: string) =>
+				app.inject({
+					method: "GET",
+					url: "/oidc/me",
+					headers: { host: HOST, authorization: `Bearer ${accessToken}` },
+				});
+
+			/** 拿授权码换 token，返回下游看到的两份 claim */
+			async function redeem(code: string | null) {
+				const res = await exchange({
+					clientId: CLIENT_A.id,
+					secret: CLIENT_A.secret,
+					method: "post",
+					code: code ?? "",
+				});
+				expect(res.statusCode).toBe(200);
+				const body = res.json() as {
+					id_token: string;
+					access_token: string;
+					scope: string;
+				};
+				return {
+					scope: body.scope,
+					accessToken: body.access_token,
+					idToken: decodeJwt(body.id_token),
+					me: (await userinfo(body.access_token)).json(),
+				};
 			}
 
 			const auditRows = () =>
@@ -454,26 +518,10 @@ maybe("IdP 路由契约 (需要 DATABASE_URL)", () => {
 
 			it("员工走完全程：回调与 resume 各实时校验一次，token 与 userinfo 不再问钉钉", async () => {
 				const jar: Jar = new Map();
-				const code = await resume(jar, await scan(jar, MEMBER_UNIONID));
-
-				const token = await exchange({
-					clientId: CLIENT_A.id,
-					secret: CLIENT_A.secret,
-					method: "post",
-					code,
-				});
-				expect(token.json()).toMatchObject({
-					access_token: expect.any(String),
-				});
-				const me = await app.inject({
-					method: "GET",
-					url: "/oidc/me",
-					headers: {
-						host: HOST,
-						authorization: `Bearer ${token.json().access_token}`,
-					},
-				});
-				expect(me.json()).toMatchObject({ sub: MEMBER_UNIONID });
+				const { me } = await redeem(
+					await resume(jar, await scan(jar, MEMBER_UNIONID)),
+				);
+				expect(me).toMatchObject({ sub: MEMBER_UNIONID });
 
 				// ⚠️ 升级 oidc-provider 的哨兵（`~/oidc/account` 只在 token 为空时实时校验）：少一次 =
 				// 复用会话不再实时校验，多了 = token 端点或 userinfo 也在外呼
@@ -519,14 +567,7 @@ maybe("IdP 路由契约 (需要 DATABASE_URL)", () => {
 				await resume(jar, await scan(jar, MEMBER_UNIONID));
 
 				employment = "not_employee";
-				const res = await authorize(
-					{ client_id: CLIENT_A.id, redirect_uri: REDIRECT_A, prompt: "none" },
-					headersOf(jar),
-				);
-				expect(res.statusCode).toBe(303);
-				const to = new URL(String(res.headers.location));
-				expect(`${to.origin}${to.pathname}`).toBe(REDIRECT_A);
-				expect(to.searchParams.get("error")).toBe("login_required");
+				expect((await silent(jar)).get("error")).toBe("login_required");
 			});
 
 			it("钉钉确认是员工、同步结果里没有（新人）→ 补同步后登录，多一条 sync.trigger", async () => {
@@ -548,6 +589,134 @@ maybe("IdP 路由契约 (需要 DATABASE_URL)", () => {
 					actorId: NEW_HIRE_UNIONID,
 					targetId: DINGTALK_APP_KEY,
 					details: { summary: SYNC_TRIGGER_SUMMARY.refreshed },
+				});
+			});
+
+			describe("可选 scope departments → dept_ids", () => {
+				const BASE = "openid profile email";
+				const WITH_DEPTS = `${BASE} departments`;
+				const NO_DEPT = member("itest.scan.nodept");
+				const NO_DEPT_UNIONID = NO_DEPT.unionid ?? "";
+				/** 直属 30、9（按字符串排序会错）；7 是 9 的上级，不该出现 */
+				const ORG: FetchedOrg = {
+					departments: [
+						ROOT_DEPT,
+						{ id: 7, parentId: 1, name: "中心", ancestorIds: [1] },
+						{ id: 9, parentId: 7, name: "甲组", ancestorIds: [1, 7] },
+						{ id: 30, parentId: 1, name: "乙部", ancestorIds: [1] },
+					],
+					membersByDept: [
+						{ deptId: 30, members: [SCAN_MEMBER] },
+						{ deptId: 9, members: [SCAN_MEMBER] },
+						// 不在部门列表里的部门：这个人落库后没有任何部门
+						{ deptId: 404, members: [NO_DEPT] },
+					],
+				};
+				const DEPT_IDS = [9, 30];
+
+				beforeEach(() => seedOrgSync(deps.db, DINGTALK_APP_KEY, ORG));
+
+				it("请求了：id_token 与 userinfo 都带直属部门，升序、不含上级", async () => {
+					const jar: Jar = new Map();
+					const r = await redeem(
+						await resume(jar, await scan(jar, MEMBER_UNIONID, WITH_DEPTS)),
+					);
+
+					expect(r.scope).toBe(WITH_DEPTS);
+					expect(r.idToken.dept_ids).toEqual(DEPT_IDS);
+					expect(r.me.dept_ids).toEqual(DEPT_IDS);
+				});
+
+				it("请求了、这个人没有部门：给 [] 而不是不出现", async () => {
+					const jar: Jar = new Map();
+					const r = await redeem(
+						await resume(jar, await scan(jar, NO_DEPT_UNIONID, WITH_DEPTS)),
+					);
+
+					expect(r.idToken.dept_ids).toEqual([]);
+					expect(r.me.dept_ids).toEqual([]);
+				});
+
+				// 整份比对：多一个键、少一个键都红
+				it("只请求 openid profile email：两份输出里没有 dept_ids，也没有别的变化", async () => {
+					const jar: Jar = new Map();
+					const r = await redeem(
+						await resume(jar, await scan(jar, MEMBER_UNIONID, BASE)),
+					);
+
+					const claims = {
+						sub: MEMBER_UNIONID,
+						name: SCAN_MEMBER.name,
+						preferred_username: "itest.scan.member",
+						email: SCAN_MEMBER.org_email,
+						email_verified: true,
+					};
+					expect(r.scope).toBe(BASE);
+					expect(r.me).toEqual(claims);
+					expect(r.idToken).toEqual({
+						...claims,
+						iss: ISSUER,
+						aud: CLIENT_A.id,
+						iat: expect.any(Number),
+						exp: expect.any(Number),
+					});
+				});
+
+				// ⚠️ `oidc/provider.ts` 的 loadExistingGrant 的哨兵
+				it("复用以前没请求过它的会话：不出任何交互，照样拿到 dept_ids", async () => {
+					const jar: Jar = new Map();
+					await resume(jar, await scan(jar, MEMBER_UNIONID, BASE));
+
+					const to = await silent(jar, WITH_DEPTS);
+
+					expect(to.get("error")).toBeNull();
+					const r = await redeem(to.get("code"));
+					expect(r.idToken.dept_ids).toEqual(DEPT_IDS);
+					expect(r.me.dept_ids).toEqual(DEPT_IDS);
+				});
+
+				// grant 是累加的，给不给要看这一次请求了什么
+				it("会话里授予过、这一次没请求：不带 dept_ids", async () => {
+					const jar: Jar = new Map();
+					await resume(jar, await scan(jar, MEMBER_UNIONID, WITH_DEPTS));
+
+					const r = await redeem((await silent(jar, BASE)).get("code"));
+
+					expect(r.scope).toBe(BASE);
+					expect(r.idToken).not.toHaveProperty("dept_ids");
+					expect(r.me).not.toHaveProperty("dept_ids");
+				});
+
+				it("部门变了：同步之后再登录就是新值", async () => {
+					const jar: Jar = new Map();
+					await resume(jar, await scan(jar, MEMBER_UNIONID, WITH_DEPTS));
+					await seedOrgSync(deps.db, DINGTALK_APP_KEY, {
+						...ORG,
+						membersByDept: [{ deptId: 7, members: [SCAN_MEMBER] }],
+					});
+
+					const r = await redeem((await silent(jar, WITH_DEPTS)).get("code"));
+
+					expect(r.idToken.dept_ids).toEqual([7]);
+				});
+
+				it("离职的人：请求了它也不准入 —— 静默授权、旧 access_token、重新扫码都拒", async () => {
+					const jar: Jar = new Map();
+					const { accessToken } = await redeem(
+						await resume(jar, await scan(jar, MEMBER_UNIONID, WITH_DEPTS)),
+					);
+
+					employment = "not_employee";
+					await seedOrgSync(deps.db, DINGTALK_APP_KEY, {
+						...ORG,
+						membersByDept: [{ deptId: 9, members: [NO_DEPT] }],
+					});
+
+					const to = await silent(jar, WITH_DEPTS);
+					expect(to.get("error")).toBe("login_required");
+					expect((await userinfo(accessToken)).statusCode).toBe(401);
+					const cb = await scan(jar, MEMBER_UNIONID, WITH_DEPTS);
+					expect(cb.statusCode).toBe(403);
 				});
 			});
 		});

@@ -1,10 +1,14 @@
 import type { EventEmitter } from "node:events";
 import type { IncomingMessage } from "node:http";
-import Provider, { interactionPolicy } from "oidc-provider";
+import Provider, {
+	interactionPolicy,
+	type KoaContextWithOIDC,
+} from "oidc-provider";
 
 import type { Deps } from "../deps";
 import { pickAuthEntries } from "../domain/config-json";
 import {
+	CLAIMS_BY_SCOPE,
 	CLIENT_GRANT_TYPES,
 	CLIENT_RESPONSE_TYPES,
 	CLIENT_SCOPE,
@@ -46,6 +50,31 @@ function interactionPolicyWithAdmission() {
 	return policy;
 }
 
+/**
+ * 复用会话时，把这次请求里新出现的 scope 补进会话已有的 grant。找 grant 的那半与上游默认实现相同
+ * （它不导出）。
+ * ⚠️ 别删：旧 grant 里没有新 scope，上游的 consent 检查就要求交互 —— 用户被送去再扫一次码，
+ * `prompt=none` 的下游拿到 consent_required。我们没有同意页，扫码回调也是请求什么就授予什么。
+ * 不会多给：发出去的是 grant 与这次请求的交集，请求本身已过 `CLIENT_SCOPE` 的校验。
+ */
+async function loadExistingGrant({ oidc }: KoaContextWithOIDC) {
+	const grantId =
+		oidc.result?.consent?.grantId ||
+		(oidc.client && oidc.session?.grantIdFor(oidc.client.clientId));
+	const grant = grantId ? await oidc.provider.Grant.find(grantId) : undefined;
+	if (!grant) return undefined;
+
+	const granted = new Set(grant.getOIDCScope().split(" "));
+	const missing = [...oidc.requestParamOIDCScopes].filter(
+		(s) => !granted.has(s),
+	);
+	if (missing.length > 0) {
+		grant.addOIDCScope(missing);
+		await grant.save();
+	}
+	return grant;
+}
+
 export async function createOidcProvider(
 	deps: Deps,
 	env: IdpEnv,
@@ -74,12 +103,7 @@ export async function createOidcProvider(
 			token_endpoint_auth_method: CLIENT_TOKEN_AUTH_METHOD,
 		})),
 
-		// 与 `CLIENT_SCOPE` 改一边要改另一边。刻意没有 `roles`：那是下游的事
-		claims: {
-			openid: ["sub"],
-			profile: ["name", "preferred_username", "picture"],
-			email: ["email", "email_verified"],
-		},
+		claims: CLAIMS_BY_SCOPE,
 
 		// ⚠️ 默认 true 会让 id_token 里只有 `sub`，只读 id_token 的下游看不到任何 claim
 		conformIdTokenClaims: false,
@@ -95,6 +119,8 @@ export async function createOidcProvider(
 			// 浏览器可见路径：interaction cookie 按它做 path 作用域
 			url: (_ctx, interaction) => `/oidc/interaction/${interaction.uid}`,
 		},
+
+		loadExistingGrant,
 
 		pkce: { required: () => true },
 
